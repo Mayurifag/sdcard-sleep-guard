@@ -8,6 +8,7 @@
 #include <os/log.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,15 +24,19 @@ extern char **environ;
 enum guard_phase {
     PHASE_READY,
     PHASE_PREPARING,
-    PHASE_UNMOUNTED,
+    PHASE_AWAITING_RESTORE,
     PHASE_PREPARED_MOUNTED,
     PHASE_FLUSHING,
     PHASE_RESTORING
 };
 
+enum volume_check {
+    CAPTURE_IDENTITY,
+    VERIFY_IDENTITY
+};
+
 struct power_request {
-    bool pending;
-    uint64_t generation;
+    dispatch_source_t timeout;
     long token;
 };
 
@@ -51,21 +56,21 @@ static dispatch_queue_t work_queue;
 static enum guard_phase phase;
 static struct power_request can_sleep_request;
 static struct power_request will_sleep_request;
-static uint64_t next_generation;
 static uuid_t volume_uuid;
 static uuid_string_t volume_uuid_text;
-static bool volume_uuid_valid;
+static int monitored_volume = -1;
 static bool restart_opencloud;
-static bool resume_requested;
+static atomic_bool resume_requested;
 static int restore_attempts;
+static uint64_t restore_generation;
 
 static void restore_if_requested(void);
 static void handle_sleep_request(natural_t message);
 
 static void handle_pending_sleep_request(void) {
-    if (will_sleep_request.pending) {
+    if (will_sleep_request.timeout) {
         handle_sleep_request(kIOMessageSystemWillSleep);
-    } else if (can_sleep_request.pending) {
+    } else if (can_sleep_request.timeout) {
         handle_sleep_request(kIOMessageCanSystemSleep);
     }
 }
@@ -80,54 +85,61 @@ static bool mounted(void) {
     return statfs(volume_path, &mount) == 0 && matches_volume(&mount);
 }
 
-static void volume_uuid_attributes(struct attrlist *attributes) {
-    memset(attributes, 0, sizeof(*attributes));
-    attributes->bitmapcount = ATTR_BIT_MAP_COUNT;
-    attributes->volattr = ATTR_VOL_UUID;
-}
-
-static bool copy_volume_uuid_at_path(uuid_t uuid) {
-    struct attrlist attributes = {0};
+static bool read_volume_uuid(int fd, uuid_t uuid) {
+    struct attrlist attributes = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS,
+        .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID
+    };
     struct {
         uint32_t length;
+        attribute_set_t returned;
         uuid_t uuid;
-    } result;
-    volume_uuid_attributes(&attributes);
-    if (getattrlist(volume_path, &attributes, &result, sizeof(result), 0) != 0) {
+    } result = {0};
+    if (fgetattrlist(fd, &attributes, &result, sizeof(result), 0) != 0) {
         os_log_error(OS_LOG_DEFAULT, "Cannot read sdcard volume UUID: %{darwin.errno}d", errno);
         return false;
     }
-    uuid_copy(uuid, result.uuid);
-    return true;
-}
-
-static bool copy_volume_uuid_from_fd(int fd, uuid_t uuid) {
-    struct attrlist attributes = {0};
-    struct {
-        uint32_t length;
-        uuid_t uuid;
-    } result;
-    volume_uuid_attributes(&attributes);
-    if (fgetattrlist(fd, &attributes, &result, sizeof(result), 0) != 0) {
-        os_log_error(OS_LOG_DEFAULT, "Cannot verify sdcard volume UUID: %{darwin.errno}d", errno);
+    if (result.length != sizeof(result) || !(result.returned.volattr & ATTR_VOL_UUID) ||
+        uuid_is_null(result.uuid)) {
+        os_log_error(OS_LOG_DEFAULT, "No usable sdcard volume UUID");
         return false;
     }
     uuid_copy(uuid, result.uuid);
     return true;
 }
 
-static bool copy_volume_uuid(void) {
-    if (!copy_volume_uuid_at_path(volume_uuid)) {
-        return false;
+static bool matches_identity(int fd, const struct statfs *mount) {
+    if (monitored_volume != -1) {
+        struct statfs original;
+        return fstatfs(monitored_volume, &original) == 0 &&
+               memcmp(&original.f_fsid, &mount->f_fsid, sizeof(fsid_t)) == 0;
     }
-    uuid_unparse_upper(volume_uuid, volume_uuid_text);
-    return true;
-}
-
-static bool expected_volume_mounted(void) {
     uuid_t current_uuid;
-    return mounted() && volume_uuid_valid && copy_volume_uuid_at_path(current_uuid) &&
-           uuid_compare(current_uuid, volume_uuid) == 0;
+    return read_volume_uuid(fd, current_uuid) && uuid_compare(current_uuid, volume_uuid) == 0;
+}
+
+static bool inspect_volume(enum volume_check check) {
+    int fd = open(volume_path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        if (errno != ENOENT) {
+            os_log_error(OS_LOG_DEFAULT, "Cannot inspect sdcard: %{darwin.errno}d", errno);
+        }
+        return false;
+    }
+    struct statfs mount;
+    bool ready = fstatfs(fd, &mount) == 0 && matches_volume(&mount);
+    if (ready && check == CAPTURE_IDENTITY) {
+        if (!read_volume_uuid(fd, volume_uuid)) {
+            monitored_volume = fd;
+            return true;
+        }
+        uuid_unparse_upper(volume_uuid, volume_uuid_text);
+    } else if (ready) {
+        ready = matches_identity(fd, &mount);
+    }
+    close(fd);
+    return ready;
 }
 
 static bool flush_volume(void) {
@@ -145,10 +157,7 @@ static bool flush_volume(void) {
         os_log_error(OS_LOG_DEFAULT, "Cannot inspect sdcard before sleep: %{darwin.errno}d", errno);
         success = false;
     } else if (matches_volume(&mount)) {
-        uuid_t current_uuid;
-        if (volume_uuid_valid &&
-            (!copy_volume_uuid_from_fd(fd, current_uuid) ||
-             uuid_compare(current_uuid, volume_uuid) != 0)) {
+        if (!matches_identity(fd, &mount)) {
             os_log_error(OS_LOG_DEFAULT, "Refusing to flush an unexpected volume at sdcard path");
             success = false;
         } else if (fsync_volume_np(fd, SYNC_VOLUME_WAIT | SYNC_VOLUME_FULLSYNC) != 0) {
@@ -167,7 +176,8 @@ static bool process_matches(pid_t pid) {
 }
 
 static pid_t find_opencloud(void) {
-    int required = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    uid_t user = geteuid();
+    int required = proc_listpids(PROC_UID_ONLY, user, NULL, 0);
     if (required <= 0) {
         os_log_error(OS_LOG_DEFAULT, "Cannot list processes: %{darwin.errno}d", errno);
         return -1;
@@ -178,8 +188,8 @@ static pid_t find_opencloud(void) {
         os_log_error(OS_LOG_DEFAULT, "Cannot allocate process list");
         return -1;
     }
-    int used = proc_listpids(PROC_ALL_PIDS, 0, processes, capacity);
-    if (used < 0) {
+    int used = proc_listpids(PROC_UID_ONLY, user, processes, capacity);
+    if (used <= 0) {
         os_log_error(OS_LOG_DEFAULT, "Cannot read process list: %{darwin.errno}d", errno);
         free(processes);
         return -1;
@@ -237,13 +247,13 @@ static bool run_command(const char *executable, char *const arguments[], int tim
     return wait_for_child(child, timeout_milliseconds);
 }
 
-static bool stop_opencloud(pid_t application) {
+static void stop_opencloud(pid_t application) {
     char *arguments[] = {(char *)opencloud_executable, "--quit", NULL};
     pid_t helper;
     int result = posix_spawn(&helper, opencloud_executable, NULL, NULL, arguments, environ);
     if (result != 0) {
         os_log_error(OS_LOG_DEFAULT, "Cannot ask OpenCloud to quit: %{public}s", strerror(result));
-        return false;
+        return;
     }
     bool helper_running = true;
     for (int elapsed = 0; elapsed < 5000; elapsed += 100) {
@@ -251,7 +261,7 @@ static bool stop_opencloud(pid_t application) {
             if (helper_running) {
                 wait_for_child(helper, 1000);
             }
-            return true;
+            return;
         }
         if (helper_running) {
             int status;
@@ -266,14 +276,13 @@ static bool stop_opencloud(pid_t application) {
         wait_for_child(helper, 0);
     }
     os_log_error(OS_LOG_DEFAULT, "OpenCloud did not quit before unmount");
-    return !process_matches(application);
 }
 
 static bool unmount_volume(void) {
     if (!mounted()) {
         return true;
     }
-    if (!expected_volume_mounted()) {
+    if (!inspect_volume(VERIFY_IDENTITY)) {
         os_log_error(OS_LOG_DEFAULT, "Refusing to unmount an unexpected volume at sdcard path");
         return false;
     }
@@ -284,21 +293,18 @@ static bool unmount_volume(void) {
 
 static bool mount_volume(void) {
     if (mounted()) {
-        if (!volume_uuid_valid) {
-            return true;
-        }
-        if (expected_volume_mounted()) {
+        if (inspect_volume(VERIFY_IDENTITY)) {
             return true;
         }
         os_log_error(OS_LOG_DEFAULT, "An unexpected volume is mounted at sdcard path");
         return false;
     }
-    if (!volume_uuid_valid) {
+    if (monitored_volume != -1) {
         return false;
     }
     char *arguments[] = {"/usr/sbin/diskutil", "quiet", "mount", volume_uuid_text, NULL};
     run_command("/usr/sbin/diskutil", arguments, 15000);
-    return expected_volume_mounted();
+    return inspect_volume(VERIFY_IDENTITY);
 }
 
 static bool launch_opencloud(void) {
@@ -306,7 +312,7 @@ static bool launch_opencloud(void) {
     if (application > 0) {
         return true;
     }
-    if (application < 0) {
+    if (application < 0 || !inspect_volume(VERIFY_IDENTITY) || !resume_requested) {
         return false;
     }
     char *arguments[] = {"/usr/bin/open", "-g", "-j", "-b", (char *)opencloud_bundle_id, NULL};
@@ -327,8 +333,10 @@ static bool launch_opencloud(void) {
 }
 
 static void allow_request(struct power_request *request) {
-    if (request->pending) {
-        request->pending = false;
+    if (request->timeout) {
+        dispatch_source_cancel(request->timeout);
+        dispatch_release(request->timeout);
+        request->timeout = NULL;
         IOAllowPowerChange(power_connection, request->token);
     }
 }
@@ -340,47 +348,61 @@ static void allow_all_requests(void) {
 
 static void set_request(struct power_request *request, long token) {
     allow_request(request);
-    request->pending = true;
     request->token = token;
-    request->generation = ++next_generation;
-    uint64_t generation = request->generation;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
-                   dispatch_get_main_queue(), ^{
-        if (request->pending && request->generation == generation) {
-            os_log_error(OS_LOG_DEFAULT, "sdcard sleep preparation timed out; allowing sleep");
-            allow_request(request);
-        }
+    request->timeout = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
+                                              dispatch_get_main_queue());
+    dispatch_source_set_timer(request->timeout, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
+                              DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(request->timeout, ^{
+        os_log_error(OS_LOG_DEFAULT, "sdcard sleep preparation timed out; allowing sleep");
+        allow_request(request);
     });
+    dispatch_activate(request->timeout);
 }
 
 static void schedule_restore_retry(void) {
-    if (!resume_requested || restore_attempts >= 12) {
+    if (restore_attempts >= 12) {
         return;
     }
+    uint64_t generation = restore_generation;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
-        restore_if_requested();
+        if (generation == restore_generation) {
+            restore_if_requested();
+        }
     });
 }
 
 static void start_restore(void) {
     phase = PHASE_RESTORING;
     restore_attempts++;
+    restore_generation++;
     bool should_restart_opencloud = restart_opencloud;
     dispatch_async(work_queue, ^{
         bool volume_ready = mount_volume();
-        bool opencloud_ready =
-            !should_restart_opencloud || (volume_ready && launch_opencloud());
+        bool restored = volume_ready && (!should_restart_opencloud || launch_opencloud());
+        struct statfs original;
+        bool lost_mount = !volume_ready && monitored_volume != -1 &&
+                          fstatfs(monitored_volume, &original) == -1;
+        if (monitored_volume != -1 && (restored || lost_mount)) {
+            close(monitored_volume);
+            monitored_volume = -1;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (volume_ready && opencloud_ready) {
+            if (restored || lost_mount) {
+                if (lost_mount) {
+                    os_log_error(OS_LOG_DEFAULT, "Original sdcard mount lost and no UUID to restore it");
+                }
                 phase = PHASE_READY;
                 restart_opencloud = false;
                 resume_requested = false;
                 restore_attempts = 0;
             } else {
-                phase = volume_ready ? PHASE_PREPARED_MOUNTED : PHASE_UNMOUNTED;
-                os_log_error(OS_LOG_DEFAULT, "Cannot fully restore sdcard after sleep");
-                schedule_restore_retry();
+                phase = PHASE_AWAITING_RESTORE;
+                if (resume_requested) {
+                    os_log_error(OS_LOG_DEFAULT, "Cannot fully restore sdcard after sleep");
+                    schedule_restore_retry();
+                }
             }
             handle_pending_sleep_request();
         });
@@ -392,7 +414,7 @@ static void restore_if_requested(void) {
         phase == PHASE_RESTORING) {
         return;
     }
-    if (phase == PHASE_READY && !restart_opencloud) {
+    if (phase == PHASE_READY) {
         resume_requested = false;
         restore_attempts = 0;
         return;
@@ -417,7 +439,7 @@ static void start_final_flush(void) {
             if (!success) {
                 os_log_error(OS_LOG_DEFAULT, "sdcard flush failed; allowing sleep");
             }
-            phase = volume_still_mounted ? PHASE_PREPARED_MOUNTED : PHASE_UNMOUNTED;
+            phase = volume_still_mounted ? PHASE_PREPARED_MOUNTED : PHASE_AWAITING_RESTORE;
             allow_all_requests();
             restore_if_requested();
         });
@@ -425,18 +447,18 @@ static void start_final_flush(void) {
 }
 
 static void start_preparation(void) {
+    bool continuing = phase == PHASE_AWAITING_RESTORE;
     phase = PHASE_PREPARING;
-    __block struct preparation_result result = {0};
     dispatch_async(work_queue, ^{
-        result.volume_was_mounted = mounted();
-        volume_uuid_valid = result.volume_was_mounted && copy_volume_uuid();
+        struct preparation_result result = {0};
+        result.volume_was_mounted = inspect_volume(continuing ? VERIFY_IDENTITY : CAPTURE_IDENTITY);
         if (result.volume_was_mounted) {
             pid_t application = find_opencloud();
             result.opencloud_was_running = application > 0;
             if (application > 0) {
                 stop_opencloud(application);
             }
-            if (volume_uuid_valid) {
+            if (monitored_volume == -1) {
                 result.unmounted = unmount_volume();
             }
             if (!result.unmounted) {
@@ -446,9 +468,9 @@ static void start_preparation(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             restart_opencloud = restart_opencloud || result.opencloud_was_running;
             if (!result.volume_was_mounted) {
-                phase = PHASE_READY;
+                phase = continuing ? PHASE_AWAITING_RESTORE : PHASE_READY;
             } else if (result.unmounted) {
-                phase = PHASE_UNMOUNTED;
+                phase = PHASE_AWAITING_RESTORE;
             } else {
                 phase = PHASE_PREPARED_MOUNTED;
                 if (!result.flushed) {
@@ -468,10 +490,8 @@ static void start_preparation(void) {
 static void handle_sleep_request(natural_t message) {
     switch (phase) {
         case PHASE_READY:
+        case PHASE_AWAITING_RESTORE:
             start_preparation();
-            break;
-        case PHASE_UNMOUNTED:
-            allow_all_requests();
             break;
         case PHASE_PREPARED_MOUNTED:
             if (message == kIOMessageSystemWillSleep) {
