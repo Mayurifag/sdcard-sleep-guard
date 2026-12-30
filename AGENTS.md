@@ -27,3 +27,11 @@ This builds the binary and runs the Clang static analyzer and workflow linter.
 Use `make clean` to remove the binary.
 Do not run the guard or trigger power, disk, or OpenCloud operations during
 automated checks.
+
+## Dotfiles
+
+For guard changes, follow `~/airules/chezmoi.md`. Update the release URL and
+checksum in the dotfiles at `.chezmoiexternals/sdcard-sleep-guard.toml.tmpl`.
+Apply the source and its macOS setup script together. Verify the rebuilt
+executable and the `local.sdcard-sleep-guard` LaunchAgent without triggering
+sleep.
