@@ -35,6 +35,12 @@ enum volume_check {
     VERIFY_IDENTITY
 };
 
+enum mount_state {
+    MOUNT_ABSENT,
+    MOUNT_PRESENT,
+    MOUNT_UNKNOWN
+};
+
 struct power_request {
     dispatch_source_t timeout;
     long token;
@@ -80,9 +86,16 @@ static bool matches_volume(const struct statfs *mount) {
            strcmp(mount->f_mntonname, volume_path) == 0;
 }
 
-static bool mounted(void) {
+static enum mount_state check_mount(void) {
     struct statfs mount;
-    return statfs(volume_path, &mount) == 0 && matches_volume(&mount);
+    if (statfs(volume_path, &mount) == 0) {
+        return matches_volume(&mount) ? MOUNT_PRESENT : MOUNT_ABSENT;
+    }
+    if (errno == ENOENT) {
+        return MOUNT_ABSENT;
+    }
+    os_log_error(OS_LOG_DEFAULT, "Cannot check sdcard mount: %{darwin.errno}d", errno);
+    return MOUNT_UNKNOWN;
 }
 
 static bool read_volume_uuid(int fd, uuid_t uuid) {
@@ -279,8 +292,9 @@ static void stop_opencloud(pid_t application) {
 }
 
 static bool unmount_volume(void) {
-    if (!mounted()) {
-        return true;
+    enum mount_state state = check_mount();
+    if (state != MOUNT_PRESENT) {
+        return state == MOUNT_ABSENT;
     }
     if (!inspect_volume(VERIFY_IDENTITY)) {
         os_log_error(OS_LOG_DEFAULT, "Refusing to unmount an unexpected volume at sdcard path");
@@ -288,18 +302,19 @@ static bool unmount_volume(void) {
     }
     char *arguments[] = {"/usr/sbin/diskutil", "quiet", "unmount", volume_uuid_text, NULL};
     run_command("/usr/sbin/diskutil", arguments, 7000);
-    return !mounted();
+    return check_mount() == MOUNT_ABSENT;
 }
 
 static bool mount_volume(void) {
-    if (mounted()) {
+    enum mount_state state = check_mount();
+    if (state == MOUNT_PRESENT) {
         if (inspect_volume(VERIFY_IDENTITY)) {
             return true;
         }
         os_log_error(OS_LOG_DEFAULT, "An unexpected volume is mounted at sdcard path");
         return false;
     }
-    if (monitored_volume != -1) {
+    if (state == MOUNT_UNKNOWN || monitored_volume != -1) {
         return false;
     }
     char *arguments[] = {"/usr/sbin/diskutil", "quiet", "mount", volume_uuid_text, NULL};
@@ -434,7 +449,7 @@ static void start_final_flush(void) {
     phase = PHASE_FLUSHING;
     dispatch_async(work_queue, ^{
         bool success = flush_volume();
-        bool volume_still_mounted = mounted();
+        bool volume_still_mounted = check_mount() == MOUNT_PRESENT;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!success) {
                 os_log_error(OS_LOG_DEFAULT, "sdcard flush failed; allowing sleep");
